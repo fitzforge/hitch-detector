@@ -1,0 +1,13 @@
+## Interface: 16001
+## Title: Hitch Detector
+## Notes: Shows which addons, and how much of the game itself, took the time when the game hitches.
+## Author: fitzforge
+## Version: 0.1.1
+## X-License: GPL-3.0-only
+## X-Website: https://github.com/fitzforge/hitch-detector
+## SavedVariables: HitchDetectorDB
+## IconTexture: Interface\Icons\INV_Misc_PocketWatch_01
+## AddonCompartmentFunc: HitchDetector_OnAddonCompartmentClick
+
+Core.lua
+UI.lua
