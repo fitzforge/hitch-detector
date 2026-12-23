@@ -220,7 +220,11 @@ local function loadDB()
 	if #sessions == 0 and lastReport then
 		sessions[1] = { mig = 1, e = lastReportAt, r = lastReport }
 	end
-	db = { settings = settings, lastReport = lastReport, lastReportAt = lastReportAt, names = names, sessions = sessions }
+	local dashPos
+	if type(old.dashPos) == "table" and type(old.dashPos[1]) == "number" and type(old.dashPos[2]) == "number" then
+		dashPos = { old.dashPos[1], old.dashPos[2] }
+	end
+	db = { settings = settings, lastReport = lastReport, lastReportAt = lastReportAt, names = names, sessions = sessions, dashPos = dashPos }
 	HitchDetectorDB = db
 	threshold, memEvery = settings.threshold, settings.memInterval
 end
@@ -1298,6 +1302,7 @@ Core.say = say
 local HELP = {
 	"/hd: show or hide the window (/hitch works too)",
 	"/hd report: the report to copy · /hd last: the last session's report",
+	"/hd dashboard: the report window with charts",
 	"/hd sessions: saved sessions · /hd session <n>: one of them · /hd sessions <from> <to>",
 	"/hd sessions keep <n>: how many sessions to keep (5-100, now %d)",
 	"/hd sessions hitches <n>: hitch records kept per session (50-2000, now %d)",
@@ -1316,6 +1321,8 @@ function Core.Command(msg)
 		UI.Toggle()
 	elseif cmd == "report" then
 		UI.ShowText("Report", Core.Report())
+	elseif cmd == "dashboard" then
+		if ns.Dashboard then ns.Dashboard.Toggle() end
 	elseif cmd == "last" then
 		local text, at = Core.LastReport()
 		if text then

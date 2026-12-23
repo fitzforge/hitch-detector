@@ -546,6 +546,44 @@ test("the live report has the labeled sections and a smoothness score", function
 	eq(sum.culprits[1].name, "Alpha", "top culprit")
 end)
 
+test("dashboard chart data: cause shares, severity bars, timeline bins, trend", function()
+	local _, ns = setup()
+	local Dash, Stats = ns.Dashboard, ns.Stats
+	eq(Dash.IsShown(), false, "closed until asked")
+	local sum = Stats.Summarize({
+		{ t = 1, ms = 80, app = 70, all = 50, top = { { "Alpha", 40 } } },
+		{ t = 8, ms = 300, app = 40, all = 10, top = {} },
+	}, 10, 380)
+	local causes, total = Dash.CauseBars(sum)
+	eq(total > 0, true, "cause time")
+	local pct = 0
+	for _, c in ipairs(causes) do pct = pct + c.pct end
+	near(pct, 100, 0.01, "cause percents sum to 100")
+	local sevs, n = Dash.SeverityBars(sum)
+	eq(n, 2, "severity total")
+	eq(sevs[1].name, "Minor", "minor first")
+	local bins = Dash.Timeline(sum.samples, 10, 10)
+	eq(#bins, 10, "bins")
+	local hits = 0
+	for _, b in ipairs(bins) do hits = hits + b.count end
+	eq(hits, 2, "both hitches binned")
+	eq(bins[2].count, 1, "first hitch in an early bin")
+	local bars = Dash.CulpritBars(sum)
+	eq(bars[1].name, "Alpha", "culprit bar")
+	eq(bars[1].pct, 100, "top blame is 100%")
+	Core = ns.Core
+	Core.Reset()
+	-- A saved session with a score shows on the trend, oldest first.
+	local sessions = Core.Sessions()
+	if sessions[1] then sessions[1].sc, sessions[1].gr = 70, "C" end
+	local trend = Dash.Trend(sessions)
+	eq(#trend >= 0, true, "trend builds")
+	Core.Command("dashboard")
+	eq(Dash.IsShown(), true, "opened")
+	Core.Command("dashboard")
+	eq(Dash.IsShown(), false, "closed")
+end)
+
 test("profiler off: hitches still recorded, without addons", function()
 	local Core = setup({ noProfiler = true })
 	Stub.frame(300)

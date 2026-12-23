@@ -22,6 +22,7 @@ Standalone — works with any set of addons and requires no libraries or depende
 - **On-request memory profiling** — Samples every non-secure addon's memory on demand (`/hd mem` or the window button) or on an optional timer (`/hd memory 60`), showing total usage and MB/KB growth per minute. Secure Blizzard addons are skipped safely.
 - **Self-measuring & ultra-light** — Reports its own average ms/frame alongside the game profiler's figure for Hitch Detector itself.
 - **Copy-ready plain-text reports** — One click or `/hd report` opens a clean, colour-code-free report already selected for `Ctrl+C`, and automatically saves your last session's report on logout (`/hd last`).
+- **Report dashboard** — `/hd dashboard` opens a movable chart window: cause and severity bars, a hitch timeline, culprit bars, and a score trend across saved sessions. Charts are drawn only while the window is open.
 - **Session stats** — Each hitch gets a severity tier (Minor, Moderate, Severe, Critical), a cause (Addon, Game, Unmeasured, Memory, Loading), and a score that weighs combat and clusters. The session gets a 0–100 smoothness score and a letter grade. `/hd report` is split into Summary, Severity breakdown, Causes by category, Top culprits, Worst hitches, Timeline, Memory, and Settings.
 - **Session history** — Each finished session (logout, reload, or `/hd reset`) is stored as compact data: start and end time, character, zone, totals, culprit addons, and hitch records (time, length, top addons). Reports are built from that data when you ask. List sessions with `/hd sessions`, open one with `/hd session <n>`, or limit the list to a date and time range. The last 20 sessions are kept by default (5–100), with up to 500 hitch records each (the worst ones, plus totals, when a session has more). History is pruned at logout.
 - **Graceful profiler fallback** — Addon timings come from the client's `C_AddOnProfiler`. If the profiler is disabled or unavailable, Hitch Detector still records hitches, frame times, heap activity, and context.
@@ -60,6 +61,7 @@ Standalone — works with any set of addons and requires no libraries or depende
 | --- | --- |
 | `/hd` or `/hitch` | Show or hide the Hitch Detector window |
 | `/hd report` | Open the current session report, pre-selected for `Ctrl+C` |
+| `/hd dashboard` | Open or close the chart dashboard |
 | `/hd last` | Open the report automatically saved at the end of your previous session |
 | `/hd sessions` | List saved sessions, newest first (the window's **Sessions** button does the same) |
 | `/hd session <n>` | Open saved session `n` (`1` is the newest) |
