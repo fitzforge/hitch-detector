@@ -85,6 +85,7 @@ function Stub.install()
 	_G.GetLocale = function() return "enUS" end
 	_G.InCombatLockdown = function() return Stub.inCombat end
 	_G.GetRealZoneText = function() return "Orgrimmar" end
+	_G.UnitName = function() return "Tester" end
 	_G.GetSubZoneText = function() return "Valley of Strength" end
 	_G.IsInInstance = function() return false, "none" end
 	_G.print = function(s) Stub.printed[#Stub.printed + 1] = s end

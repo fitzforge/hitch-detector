@@ -334,8 +334,9 @@ test("saved data: settings and the last report, capped; nothing else", function(
 	eq(Stub.memoryUpdates, 0, "no memory sample at logout")
 	-- The old lastReport was migrated, then this session was archived in front of it.
 	eq(#db.sessions, 2, "migrated report plus the session archived at logout")
-	eq(db.sessions[1].hitchCount, 1, "archived hitch count")
-	eq(db.sessions[2].migrated, true, "migrated report kept")
+	eq(db.sessions[1].n, 1, "archived hitch count")
+	eq(type(db.sessions[1].h), "table", "structured hitch records")
+	eq(db.sessions[2].mig, 1, "migrated report kept")
 	-- Next session.
 	setup({ db = db })
 	local text = Stub.ns.Core.LastReport()
@@ -347,7 +348,7 @@ test("0.1.1 lastReport becomes the first saved session", function()
 	setup({ db = { lastReport = "old report text", lastReportAt = 1765400000 } })
 	local sessions = Stub.ns.Core.Sessions()
 	eq(#sessions, 1, "migrated")
-	eq(sessions[1].migrated, true, "marked migrated")
+	eq(sessions[1].mig, 1, "marked migrated")
 	eq(Stub.ns.Core.SessionReport(1), "old report text", "report kept")
 	eq(Stub.ns.Core.LastReport(), "old report text", "last still works")
 end)
@@ -358,7 +359,11 @@ test("reset saves the session; sessions lists and opens by number and date", fun
 	Stub.frame(16)
 	Core.Reset()
 	eq(#Core.Sessions(), 1, "saved on reset")
-	eq(Core.Sessions()[1].hitchCount, 1, "count")
+	eq(Core.Sessions()[1].n, 1, "count")
+	eq(type(Core.Sessions()[1].h), "table", "structured hitches")
+	local hitch = Core.DecodeHitch(Core.Sessions()[1].h[1])
+	eq(hitch.ms, 300, "hitch ms")
+	eq(hitch.top[1][1], "Alpha", "interned culprit")
 	eq(Core.Session().hitchCount, 0, "fresh session")
 	local report = Core.SessionReport(1)
 	has(report, "session 1")
@@ -370,49 +375,81 @@ test("reset saves the session; sessions lists and opens by number and date", fun
 	Core.Command("sessions 2020-01-01 2030-01-01")
 	Core.Command("sessions keep 5")
 	eq(Core.Settings().maxSessions, 5, "keep")
-	Core.Command("sessions size 64")
-	eq(Core.Settings().historyKB, 64, "size")
+	eq(Core.Set("maxSessions", 2), 5, "keep clamps to 5")
+	Core.Command("sessions hitches 80")
+	eq(Core.Settings().maxHitches, 80, "hitch cap")
 	eq(Core.ParseWhen("2026-12-10") ~= nil, true, "date")
 	eq(Core.ParseWhen("nope"), nil, "bad date")
 end)
 
 test("history drops the oldest sessions past the count cap", function()
 	local Core = setup()
-	Core.Set("maxSessions", 2)
-	for _ = 1, 3 do
+	Core.Set("maxSessions", 5)
+	for _ = 1, 6 do
 		Stub.frame(16)
 		Stub.frame(80, { Beta = 40 })
 		Stub.frame(16)
 		Core.Reset()
 	end
-	eq(#Core.Sessions(), 2, "capped")
+	eq(#Core.Sessions(), 5, "capped")
 end)
 
-test("history drops oldest sessions past the size cap", function()
+test("hitch records trim to the worst ones and keep aggregate counts", function()
 	local Core = setup()
-	local bulky = string.rep("z", 8000)
-	_G.HitchDetectorDB.sessions = {}
-	for i = 1, 8 do
-		_G.HitchDetectorDB.sessions[i] = {
-			startAt = 1765400000 - i, endAt = 1765400000 - i + 10,
-			seconds = 10, frames = 10, hitchCount = 1, hitchMs = 80, worst = 80,
-			addons = {}, hitches = { { t = 1, ms = 80, top = {}, events = bulky } },
+	Core.Set("maxHitches", 50)
+	Core.Set("threshold", 50)
+	for i = 1, 60 do
+		Stub.frame(50 + i, { Alpha = 20 })
+		Stub.frame(16)
+	end
+	Core.Reset()
+	local rec = Core.Sessions()[1]
+	eq(rec.n, 60, "all hitches counted")
+	eq(#rec.h, 50, "kept the cap")
+	eq(rec.x, 10, "dropped count")
+	local smallest = Core.DecodeHitch(rec.h[1]).ms
+	for i = 2, #rec.h do
+		local ms = Core.DecodeHitch(rec.h[i]).ms
+		if ms < smallest then smallest = ms end
+	end
+	eq(smallest >= 61, true, "worst kept, smallest dropped")
+	has(Core.SessionReport(1), "totals only")
+end)
+
+test("default history stays well under 1 MB and logout prunes", function()
+	local Core = setup()
+	-- 20 sessions, each with 500 compact hitch records: the default ceiling.
+	local db = _G.HitchDetectorDB
+	db.names = { "Alpha", "Beta", "Gamma" }
+	local live = Core.Sessions()
+	for s = 1, 20 do
+		local hitches = {}
+		for i = 1, 500 do hitches[i] = string.format("%d,%d,1,20,2,5", 1765400000 + i, 50 + (i % 40)) end
+		live[s] = {
+			s = 1765400000, e = 1765403600, c = "Tester", z = "Orgrimmar",
+			d = 3600, f = 100000, n = 500, m = 40000, w = 90, th = 50,
+			a = { { 1, 100, 2000, 40 } }, h = hitches,
 		}
 	end
-	Core.Set("historyKB", 32)
-	eq(#Core.Sessions() >= 1, true, "kept at least one")
-	eq(#Core.Sessions() < 8, true, "size cap dropped some")
-	eq(Core.Sessions()[1].endAt, 1765400000 - 1 + 10, "newest kept")
+	eq(Core.HistorySize() < 900 * 1024, true, "defaults under the size ceiling")
+	eq(Core.HistorySize() < 1024 * 1024, true, "under 1 MB")
+	-- One more session at logout drops the oldest.
+	Stub.frame(16)
+	Stub.frame(80, { Alpha = 40 })
+	Stub.frame(16)
+	Stub.fire("PLAYER_LOGOUT")
+	eq(#_G.HitchDetectorDB.sessions, 20, "pruned at logout")
+	eq(Core.HistorySize() < 1024 * 1024, true, "still under 1 MB")
 end)
 
 test("date and time range filters saved sessions", function()
 	local Core = setup()
 	-- Two saved sessions with known start and end times.
 	_G.HitchDetectorDB.sessions = {
-		{ startAt = Core.ParseWhen("2026-12-10T18:00"), endAt = Core.ParseWhen("2026-12-10T19:00"),
-			seconds = 60, frames = 10, hitchCount = 2, hitchMs = 200, worst = 120, addons = {}, hitches = {} },
-		{ startAt = Core.ParseWhen("2026-12-01T10:00"), endAt = Core.ParseWhen("2026-12-01T11:00"),
-			seconds = 60, frames = 10, hitchCount = 1, hitchMs = 80, worst = 80, addons = {}, hitches = {} },
+		{ s = Core.ParseWhen("2026-12-10T18:00"), e = Core.ParseWhen("2026-12-10T19:00"),
+			d = 60, f = 10, n = 2, m = 200, w = 120, a = {}, h = {} },
+		{ s = Core.ParseWhen("2026-12-01T10:00"), e = Core.ParseWhen("2026-12-01T11:00"),
+			d = 60, f = 10, n = 1, m = 80, w = 80, a = {}, h = {} },
 	}
 	local day = Core.SessionsBetween(Core.ParseWhen("2026-12-10"), Core.ParseWhen("2026-12-10", true))
 	eq(#day, 1, "one session on the 10th")
@@ -433,9 +470,11 @@ test("session history survives logout and the next login", function()
 	Stub.fire("PLAYER_LOGOUT")
 	local db = _G.HitchDetectorDB
 	eq(#db.sessions, 1, "archived at logout")
-	eq(db.sessions[1].hitchCount, 1, "hitch kept")
-	eq(db.sessions[1].addons[1].name, "Alpha", "culprit kept")
-	eq(#db.sessions[1].hitches, 1, "last hitch kept")
+	eq(db.sessions[1].n, 1, "hitch kept")
+	eq(Core.AddonName(db.sessions[1].a[1][1]), "Alpha", "culprit kept")
+	eq(#db.sessions[1].h, 1, "hitch record kept")
+	eq(db.sessions[1].c, "Tester", "character kept")
+	eq(db.sessions[1].z, "Orgrimmar", "zone kept")
 	-- Reload: a new client with the same SavedVariables.
 	setup({ db = db })
 	local again = Stub.ns.Core
