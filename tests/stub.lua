@@ -173,9 +173,15 @@ end
 -- Loads the addon's files as the client does, with one namespace.
 function Stub.load()
 	Stub.ns = {}
-	for _, file in ipairs({ "Core.lua", "UI.lua" }) do
-		local chunk = assert(loadfile(root .. "/HitchDetector/" .. file))
-		chunk("HitchDetector", Stub.ns)
+	local files = { "Core.lua", "Stats.lua", "UI.lua", "Dashboard.lua" }
+	for _, file in ipairs(files) do
+		local path = root .. "/HitchDetector/" .. file
+		local fh = io.open(path, "r")
+		if fh then
+			fh:close()
+			local chunk = assert(loadfile(path))
+			chunk("HitchDetector", Stub.ns)
+		end
 	end
 	Stub.watcher = Stub.frames[1]
 	return Stub.ns

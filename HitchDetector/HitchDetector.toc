@@ -10,4 +10,5 @@
 ## AddonCompartmentFunc: HitchDetector_OnAddonCompartmentClick
 
 Core.lua
+Stats.lua
 UI.lua

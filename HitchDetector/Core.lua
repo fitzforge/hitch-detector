@@ -250,7 +250,7 @@ local function newSession()
 		own = { watch = 0, events = 0, mem = 0, ui = 0, base = 0, other = 0 },
 		memSamples = 0, nextMem = memEvery,
 		startedAt = time and time() or nil,
-		log = {}, dropN = 0, dropMs = 0,
+		log = {}, dropN = 0, dropMs = 0, samples = {},
 	}
 end
 S = newSession()
@@ -468,11 +468,17 @@ local function finalize(h, app, all)
 		end
 	end
 	chatLine(h)
+	-- Full sample for scoring; the saved log keeps the worst records only.
+	local sample = {
+		at = time and time() or 0, t = h.t, ms = h.ms, app = h.app, all = h.all,
+		combat = h.combat, tags = h.tags, heapKB = h.heapKB, events = h.events, top = {},
+	}
+	for i = 1, min(3, #h.top) do sample.top[i] = { h.top[i][1], h.top[i][2] } end
+	if S.samples and #S.samples < 4000 then S.samples[#S.samples + 1] = sample end
 	-- Compact live log for the saved session: time, length, top culprits.
 	local log = S.log
 	if log then
-		local row = { at = time and time() or 0, ms = h.ms, top = {} }
-		for i = 1, min(3, #h.top) do row.top[i] = { h.top[i][1], h.top[i][2] } end
+		local row = sample
 		log[#log + 1] = row
 		local cap = settings and settings.maxHitches or DEFAULTS.maxHitches
 		if #log > cap then
@@ -644,7 +650,12 @@ local function packRow(ix, row)
 			out[#out + 1] = tostring(floor(took * 10 + 0.5) / 10)
 		end
 	end
-	return concat(out, ",")
+	local packed = concat(out, ",")
+	-- Context suffix, ignored by older readers that only split the numbers before it:
+	-- combat flag, loading flag, heap KB.
+	local combat = row.combat and 1 or 0
+	local loading = (row.tags and row.tags:find("loading screen", 1, true)) and 1 or 0
+	return packed .. ";" .. combat .. "," .. loading .. "," .. tostring(floor(row.heapKB or 0))
 end
 
 local function hitchMs(row)
@@ -657,14 +668,24 @@ end
 function Core.DecodeHitch(row)
 	if type(row) == "table" then return row end
 	if type(row) ~= "string" then return nil end
+	local body, ctx = row:match("^([^;]*);?(.*)$")
 	local nums = {}
-	for n in row:gmatch("[^,]+") do nums[#nums + 1] = tonumber(n) end
+	for n in (body or row):gmatch("[^,]+") do nums[#nums + 1] = tonumber(n) end
+	local combat, loading, heap
+	if ctx and ctx ~= "" then
+		local c = {}
+		for n in ctx:gmatch("[^,]+") do c[#c + 1] = tonumber(n) end
+		combat, loading, heap = c[1] == 1, c[2] == 1, c[3]
+	end
 	local top = {}
 	for i = 3, #nums, 2 do
 		local name = Core.AddonName(nums[i])
 		if name then top[#top + 1] = { name, nums[i + 1] } end
 	end
-	return { at = nums[1], ms = nums[2], top = top }
+	return {
+		at = nums[1], ms = nums[2], top = top, combat = combat or nil,
+		tags = loading and "just after a loading screen" or nil, heapKB = heap,
+	}
 end
 
 local function trimHitchList(list, cap)
@@ -690,7 +711,8 @@ local function reindexNames()
 			for _, h in ipairs(rec.h) do
 				if type(h) == "string" then
 					local i = 0
-					for n in h:gmatch("[^,]+") do
+					local body = h:match("^[^;]*") or h
+					for n in body:gmatch("[^,]+") do
 						i = i + 1
 						if i >= 3 and (i % 2) == 1 then used[tonumber(n)] = true end
 					end
@@ -715,13 +737,15 @@ local function reindexNames()
 			for hi, h in ipairs(rec.h) do
 				if type(h) == "string" then
 					local nums, i = {}, 0
-					for n in h:gmatch("[^,]+") do
+					local body, suffix = h:match("^([^;]*)(;.*)$")
+					body = body or h
+					for n in body:gmatch("[^,]+") do
 						i = i + 1
 						local v = tonumber(n)
 						if i >= 3 and (i % 2) == 1 then v = map[v] or v end
 						nums[i] = tostring(v)
 					end
-					rec.h[hi] = concat(nums, ",")
+					rec.h[hi] = concat(nums, ",") .. (suffix or "")
 				elseif type(h) == "table" then
 					for i = 3, #h, 2 do h[i] = map[h[i]] or h[i] end
 				end
@@ -779,6 +803,10 @@ local function archiveSession()
 		a = packed, h = hitches,
 	}
 	if (s.dropN or 0) > 0 then rec.x, rec.xm = s.dropN, s.dropMs end
+	if ns.Stats then
+		local sum = ns.Stats.Summarize(s.samples or {}, s.seconds, s.hitchMs)
+		rec.sc, rec.gr = sum.score, sum.grade
+	end
 	table.insert(db.sessions, 1, rec)
 	pruneHistory()
 end
@@ -908,6 +936,10 @@ function Core.SetWindowOpen(open)
 end
 
 function Core.Session() return S end
+function Core.LiveSummary()
+	if not ns.Stats then return nil end
+	return ns.Stats.Summarize(S.samples or {}, S.seconds, S.hitchMs)
+end
 function Core.LastReport() return db and db.lastReport, db and db.lastReportAt end
 function Core.Sessions() return db and db.sessions or {} end
 function Core.HistorySize() return db and sizeOf(db) or 0 end
@@ -997,6 +1029,10 @@ function Core.SessionReport(n)
 	add(fmt("Session: %s measured · %s frames", duration(rec.seconds), commas(rec.frames or 0)))
 	add(fmt("Hitches (frames of %d ms or more): %d%s", rec.threshold or threshold, rec.hitchCount or 0,
 		(rec.hitchCount or 0) > 0 and fmt(" · worst %s ms · %.1f s in all", ms(rec.worst), (rec.hitchMs or 0) / 1000) or ""))
+	if rec.score or (Core.Sessions()[n] and Core.Sessions()[n].sc) then
+		local raw = Core.Sessions()[n]
+		add(fmt("Smoothness: %d (%s)", raw.sc or 0, raw.gr or "?"))
+	end
 	if (rec.dropN or 0) > 0 then
 		add(fmt("Kept the worst hitch records; %d smaller hitch%s (%.1f s) are in the totals only.",
 			rec.dropN, rec.dropN == 1 and "" or "es", (rec.dropMs or 0) / 1000))
@@ -1099,7 +1135,16 @@ function Core.Report(quiet)
 	flush()
 	local L = {}
 	local function add(line) L[#L + 1] = line end
+	local sum = ns.Stats and ns.Stats.Summarize(s.samples or {}, s.seconds, s.hitchMs)
 	add(fmt("Hitch Detector %s report%s", Core.VERSION, date and (" · " .. date("%Y-%m-%d %H:%M")) or ""))
+	add("")
+	add("Summary")
+	if sum then
+		add(fmt("  Smoothness: %d (%s)", sum.score, sum.grade))
+		add("  Top problem: " .. sum.problem)
+		add(fmt("  Hitch rate: %.1f a minute · median %s ms · p95 %s ms · worst %s ms",
+			sum.rate, ms(sum.median), ms(sum.p95), ms(sum.worst)))
+	end
 	if GetBuildInfo then
 		local version, build, _, toc = GetBuildInfo()
 		add(fmt("Client: %s build %s (interface %s)%s", tostring(version), tostring(build), tostring(toc), GetLocale and (", " .. GetLocale()) or ""))
@@ -1123,6 +1168,29 @@ function Core.Report(quiet)
 		add("The game's addon profiler is off or missing on this client: only frame times are recorded, no addon times.")
 	end
 	add("")
+	if sum then
+		add("Severity breakdown")
+		add(fmt("  Minor %d · Moderate %d · Severe %d · Critical %d",
+			sum.severity.Minor, sum.severity.Moderate, sum.severity.Severe, sum.severity.Critical))
+		add("")
+		add("Causes by category")
+		local lost = max(1, sum.addonMs + sum.gameMs + sum.unmeasMs)
+		add(fmt("  Hitch time: addons %.1f%% · game %.1f%% · unmeasured %.1f%%",
+			ns.Stats.Pct(sum.addonMs, lost), ns.Stats.Pct(sum.gameMs, lost), ns.Stats.Pct(sum.unmeasMs, lost)))
+		add(fmt("  Addon %d · Game %d · Unmeasured %d · Memory %d · Loading %d",
+			sum.cause.Addon, sum.cause.Game, sum.cause.Unmeasured, sum.cause.Memory, sum.cause.Loading))
+		add(fmt("  Context: combat %d · loading %d · idle %d", sum.context.combat, sum.context.loading, sum.context.idle))
+		add("")
+		add("Top culprits")
+		if #sum.culprits == 0 then add("  (none)") end
+		for i = 1, min(10, #sum.culprits) do
+			local c = sum.culprits[i]
+			local share = s.hitchMs > 0 and fmt("%.1f%%", c.hitchMs * 100 / s.hitchMs) or "-"
+			add(fmt("  %2d. %s · blame %.1f · %d hitches · %s ms · worst %s ms · %s",
+				i, Core.Label(c.name), c.blame, c.hitches, ms(c.hitchMs), ms(c.worst), share))
+		end
+		add("")
+	end
 	if P then
 		add("Addons, most time per frame first (avg ms a frame · peak ms · frames over 5/10/50 ms · hitches it was in · its share of hitch time):")
 		local list = Core.TopAddons()
@@ -1163,17 +1231,23 @@ function Core.Report(quiet)
 		add("")
 	end
 	if s.hitchCount > 0 then
+		add("Worst hitches")
 		add("Hitch lines: time into the session · frame · addons, game, unmeasured · top addons in ms · context")
 		if s.hitchCount > REPORT_LAST then
 			add("Worst hitches:")
 			for _, h in ipairs(s.worstList) do add("  " .. Core.HitchLine(h, true)) end
+		else
+			for _, h in ipairs(s.worstList) do add("  " .. Core.HitchLine(h, true)) end
 		end
+		add("")
+		add("Timeline")
 		add(fmt("Last %d hitch%s, newest first:", min(REPORT_LAST, s.n), s.n == 1 and "" or "es"))
 		for _, h in ipairs(Core.LastHitches(REPORT_LAST)) do add("  " .. Core.HitchLine(h, true)) end
 	else
 		add("No hitches yet.")
 	end
 	add("")
+	add("Memory")
 	if s.mem then
 		local total = 0
 		for _, kb in pairs(s.mem) do total = total + kb end
@@ -1209,6 +1283,7 @@ function Core.Report(quiet)
 		if ok and type(v) == "number" then line = line .. fmt("; the game's profiler says %.4f ms a frame", v) end
 	end
 	add(line)
+	add("Settings")
 	add(fmt("Settings: hitch threshold %d ms · chat line %s · memory sample %s", threshold, settings and settings.chat and "on" or "off",
 		memEvery > 0 and fmt("every %d s", memEvery) or "on request only"))
 	S.own.other = S.own.other + (clock() - t0)
