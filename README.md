@@ -22,6 +22,8 @@ Standalone — works with any set of addons and requires no libraries or depende
 - **On-request memory profiling** — Samples every non-secure addon's memory on demand (`/hd mem` or the window button) or on an optional timer (`/hd memory 60`), showing total usage and MB/KB growth per minute. Secure Blizzard addons are skipped safely.
 - **Self-measuring & ultra-light** — Reports its own average ms/frame alongside the game profiler's figure for Hitch Detector itself.
 - **Copy-ready plain-text reports** — One click or `/hd report` opens a clean, colour-code-free report already selected for `Ctrl+C`, and automatically saves your last session's report on logout (`/hd last`).
+- **Session stats** — Each hitch gets a severity tier (Minor, Moderate, Severe, Critical), a cause (Addon, Game, Unmeasured, Memory, Loading), and a score that weighs combat and clusters. The session gets a 0–100 smoothness score and a letter grade. `/hd report` is split into Summary, Severity breakdown, Causes by category, Top culprits, Worst hitches, Timeline, Memory, and Settings.
+- **Session history** — Each finished session (logout, reload, or `/hd reset`) is stored as compact data: start and end time, character, zone, totals, culprit addons, and hitch records (time, length, top addons). Reports are built from that data when you ask. List sessions with `/hd sessions`, open one with `/hd session <n>`, or limit the list to a date and time range. The last 20 sessions are kept by default (5–100), with up to 500 hitch records each (the worst ones, plus totals, when a session has more). History is pruned at logout.
 - **Graceful profiler fallback** — Addon timings come from the client's `C_AddOnProfiler`. If the profiler is disabled or unavailable, Hitch Detector still records hitches, frame times, heap activity, and context.
 
 ---
@@ -46,9 +48,9 @@ Standalone — works with any set of addons and requires no libraries or depende
 - Type **`/hd`** or **`/hitch`** (or click **Hitch Detector** in the minimap Addon Compartment) to open the window.
   - **Left column:** addons ranked by average ms/frame and how many hitches each was involved in.
   - **Right column:** most recent hitches with duration and top offending addons.
-  - **Bottom bar:** Pause/Resume, Reset, Sample memory, Copy report, Last session, plus inline controls for threshold, memory interval, and chat alerts.
+  - **Bottom bar:** Pause/Resume, Reset, Sample memory, Copy report, Sessions, plus inline controls for threshold, memory interval, and chat alerts.
 - Play normally. When you hit a stutter — or after a session — click **Copy report** (or run `/hd report`) and press **`Ctrl+C`**.
-- Forgot to copy before logging out or reloading? Run **`/hd last`** on your next login to pull up the previous session's report.
+- Forgot to copy before logging out or reloading? Run **`/hd last`** on your next login to pull up the previous session's report, or **`/hd sessions`** (or the window's **Sessions** button) to pick any saved session.
 
 ---
 
@@ -59,6 +61,11 @@ Standalone — works with any set of addons and requires no libraries or depende
 | `/hd` or `/hitch` | Show or hide the Hitch Detector window |
 | `/hd report` | Open the current session report, pre-selected for `Ctrl+C` |
 | `/hd last` | Open the report automatically saved at the end of your previous session |
+| `/hd sessions` | List saved sessions, newest first (the window's **Sessions** button does the same) |
+| `/hd session <n>` | Open saved session `n` (`1` is the newest) |
+| `/hd sessions <from> <to>` | List sessions overlapping that range. Dates are `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM` (local time) |
+| `/hd sessions keep <n>` | Keep at most this many sessions (`5`–`100`, default `20`) |
+| `/hd sessions hitches <n>` | Keep at most this many hitch records per session (`50`–`2000`, default `500`); if a session has more, the worst are kept and the totals still count every hitch |
 | `/hd pause` / `/hd resume` | Pause or resume watching (when paused, `OnUpdate` is detached and costs nothing) |
 | `/hd reset` | Clear all counters and hitches and start a fresh session |
 | `/hd threshold <ms>` | Set the hitch threshold in ms (`10`–`1000`, default `50`) |
@@ -127,7 +134,7 @@ Settings: hitch threshold 50 ms · chat line off · memory sample on request onl
 
 - **No hooks, no tampering:** Never hooks or wraps any other addon's functions, never modifies game frames or CVars, and never executes code from strings.
 - **Zero communication:** Sends no chat messages, no addon channel messages, and no network traffic. The optional hitch alert (`/hd chat on`) prints locally to your chat frame only.
-- **Minimal saved data:** Stores only your settings and the last session's report (capped at 16,000 characters) in `HitchDetectorDB`.
+- **Minimal saved data:** Stores your settings, the last session's report (still capped at 16,000 characters), and session history as compact structured data in `HitchDetectorDB`. Addon names are stored once and referred to by number. Each hitch record is a short string of time, length, and culprit ids with their milliseconds. At the defaults the saved data stays well under 1 MB. Oldest sessions are dropped at logout when the session cap is reached.
 
 ---
 

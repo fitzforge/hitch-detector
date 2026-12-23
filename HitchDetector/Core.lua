@@ -37,15 +37,19 @@ local LOADING_FAILSAFE = 20 -- seconds after entering the world without a loadin
 local REPORT_ADDONS = 15
 local REPORT_LAST = 15
 local REPORT_MEMORY = 10
-local REPORT_CAP = 16000 -- characters of the report kept in SavedVariables
+local REPORT_CAP = 16000 -- characters of the last-session report; history is structured, not this text
+local SESSION_ADDONS = 20 -- culprit addons kept with a saved session
+local HISTORY_BYTES = 900 * 1024 -- whole SavedVariables estimate; defaults stay well under 1 MB
 -- Memory is sampled on request by default: UpdateAddOnMemoryUsage walks every
 -- addon's memory and, with many addons loaded, is a hitch of its own.
-local DEFAULTS = { threshold = 50, chat = false, memInterval = 0 }
-local SETTINGS_VERSION = 2
+local DEFAULTS = { threshold = 50, chat = false, memInterval = 0, maxSessions = 20, maxHitches = 500 }
+local SETTINGS_VERSION = 3
 Core.DEFAULTS, Core.TOP, Core.RING, Core.REPORT_CAP = DEFAULTS, TOP, RING, REPORT_CAP
+Core.SESSION_ADDONS, Core.HISTORY_BYTES = SESSION_ADDONS, HISTORY_BYTES
 
 local clock = debugprofilestop
 local gcount = collectgarbage
+local flush, commas
 
 -- Labels for the events noted as a hitch's context.
 local EVENTS = {
@@ -153,6 +157,39 @@ local function capText(s)
 	return s
 end
 
+-- A game number, or nil when the client marked it secret.
+local function safeNum(v)
+	if issecretvalue and issecretvalue(v) then return nil end
+	return tonumber(v)
+end
+
+local function safeText(v)
+	if issecretvalue and issecretvalue(v) then return nil end
+	if type(v) == "string" and v ~= "" then return v end
+	return nil
+end
+
+local function playerName()
+	return UnitName and safeText(UnitName("player")) or nil
+end
+
+local function zoneName()
+	return GetRealZoneText and safeText(GetRealZoneText()) or nil
+end
+
+-- Rough size of a saved value, in bytes, for the history cap.
+local function sizeOf(v, depth)
+	depth = depth or 0
+	if depth > 8 then return 8 end
+	local t = type(v)
+	if t == "string" then return #v + 8 end
+	if t == "number" or t == "boolean" then return 8 end
+	if t ~= "table" then return 0 end
+	local n = 16
+	for k, x in pairs(v) do n = n + sizeOf(k, depth + 1) + sizeOf(x, depth + 1) end
+	return n
+end
+
 local function loadDB()
 	local old = type(HitchDetectorDB) == "table" and HitchDetectorDB or {}
 	local st = type(old.settings) == "table" and old.settings or {}
@@ -160,12 +197,30 @@ local function loadDB()
 		threshold = num(st.threshold, 10, 1000, DEFAULTS.threshold),
 		chat = st.chat == true,
 		memInterval = st.memInterval == 0 and 0 or num(st.memInterval, 10, 3600, DEFAULTS.memInterval),
+		maxSessions = num(st.maxSessions, 5, 100, DEFAULTS.maxSessions),
+		maxHitches = num(st.maxHitches, 50, 2000, DEFAULTS.maxHitches),
 		v = SETTINGS_VERSION,
 	}
 	-- 0.1.0 sampled every 60 s by default; an untouched 60 from then becomes on request.
 	if (tonumber(st.v) or 1) < 2 and st.memInterval == 60 then settings.memInterval = 0 end
-	-- Only the settings and the last session's report are kept.
-	db = { settings = settings, lastReport = capText(old.lastReport), lastReportAt = tonumber(old.lastReportAt) }
+	local names = {}
+	if type(old.names) == "table" then
+		for i = 1, #old.names do
+			if type(old.names[i]) == "string" then names[#names + 1] = old.names[i] end
+		end
+	end
+	local sessions = {}
+	if type(old.sessions) == "table" then
+		for i = 1, #old.sessions do
+			if type(old.sessions[i]) == "table" then sessions[#sessions + 1] = old.sessions[i] end
+		end
+	end
+	local lastReport, lastReportAt = capText(old.lastReport), safeNum(old.lastReportAt)
+	-- 0.1.1 kept only lastReport: keep that text as one history entry, once.
+	if #sessions == 0 and lastReport then
+		sessions[1] = { mig = 1, e = lastReportAt, r = lastReport }
+	end
+	db = { settings = settings, lastReport = lastReport, lastReportAt = lastReportAt, names = names, sessions = sessions }
 	HitchDetectorDB = db
 	threshold, memEvery = settings.threshold, settings.memInterval
 end
@@ -194,6 +249,8 @@ local function newSession()
 		loadingScreens = 0,
 		own = { watch = 0, events = 0, mem = 0, ui = 0, base = 0, other = 0 },
 		memSamples = 0, nextMem = memEvery,
+		startedAt = time and time() or nil,
+		log = {}, dropN = 0, dropMs = 0, samples = {},
 	}
 end
 S = newSession()
@@ -411,13 +468,36 @@ local function finalize(h, app, all)
 		end
 	end
 	chatLine(h)
+	-- Full sample for scoring; the saved log keeps the worst records only.
+	local sample = {
+		at = time and time() or 0, t = h.t, ms = h.ms, app = h.app, all = h.all,
+		combat = h.combat, tags = h.tags, heapKB = h.heapKB, events = h.events, top = {},
+	}
+	for i = 1, min(3, #h.top) do sample.top[i] = { h.top[i][1], h.top[i][2] } end
+	if S.samples and #S.samples < 4000 then S.samples[#S.samples + 1] = sample end
+	-- Compact live log for the saved session: time, length, top culprits.
+	local log = S.log
+	if log then
+		local row = sample
+		log[#log + 1] = row
+		local cap = settings and settings.maxHitches or DEFAULTS.maxHitches
+		if #log > cap then
+			local worst = 1
+			for i = 2, #log do if log[i].ms < log[worst].ms then worst = i end end
+			S.dropN = (S.dropN or 0) + 1
+			S.dropMs = (S.dropMs or 0) + log[worst].ms
+			table.remove(log, worst)
+		end
+	end
 end
 
 local function newHitch(frameMs, app, all, consumed, dkb)
 	local s = S
 	local h = { t = s.seconds, ms = frameMs, app0 = app, all0 = all, noA = consumed, heapKB = dkb, pending = true }
 	if P and not consumed then h.top0 = readTop() end
-	h.combat = InCombatLockdown and InCombatLockdown() or nil
+	local combat = InCombatLockdown and InCombatLockdown()
+	if issecretvalue and issecretvalue(combat) then combat = nil end
+	h.combat = combat or nil
 	h.zone = GetRealZoneText and GetRealZoneText() or nil
 	h.sub = GetSubZoneText and GetSubZoneText() or nil
 	if IsInInstance then
@@ -466,6 +546,11 @@ local function onUpdate(_, elapsed)
 		s.own.watch = s.own.watch + (clock() - t0)
 		return
 	end
+	elapsed = safeNum(elapsed)
+	if not elapsed then
+		s.own.watch = s.own.watch + (clock() - t0)
+		return
+	end
 	local frameMs = elapsed * 1000
 	local frames = s.frames + 1
 	s.frames = frames
@@ -478,7 +563,7 @@ local function onUpdate(_, elapsed)
 	end
 	local app, all
 	if P then
-		app, all = appMetric(LAST) or 0, allMetric(LAST) or 0
+		app, all = safeNum(appMetric(LAST)) or 0, safeNum(allMetric(LAST)) or 0
 		s.appMs = s.appMs + app
 		s.allMs = s.allMs + all
 	end
@@ -539,8 +624,196 @@ local function start()
 	if not paused then run() end
 end
 
+local function nameIndex()
+	local ix = {}
+	for i, name in ipairs(db.names or {}) do ix[name] = i end
+	return ix
+end
+
+local function intern(ix, name)
+	local id = ix[name]
+	if id then return id end
+	db.names[#db.names + 1] = name
+	id = #db.names
+	ix[name] = id
+	return id
+end
+
+-- Hitch record, one string: at,ms,addonId,addonMs[,addonId,addonMs...]
+-- Addon ids point into db.names. A string stays small in SavedVariables.
+local function packRow(ix, row)
+	local out = { tostring(row.at or 0), tostring(floor((row.ms or 0) + 0.5)) }
+	for i = 1, min(3, row.top and #row.top or 0) do
+		local name, took = row.top[i][1], row.top[i][2]
+		if type(name) == "string" and took then
+			out[#out + 1] = tostring(intern(ix, name))
+			out[#out + 1] = tostring(floor(took * 10 + 0.5) / 10)
+		end
+	end
+	local packed = concat(out, ",")
+	-- Context suffix, ignored by older readers that only split the numbers before it:
+	-- combat flag, loading flag, heap KB.
+	local combat = row.combat and 1 or 0
+	local loading = (row.tags and row.tags:find("loading screen", 1, true)) and 1 or 0
+	return packed .. ";" .. combat .. "," .. loading .. "," .. tostring(floor(row.heapKB or 0))
+end
+
+local function hitchMs(row)
+	if type(row) == "string" then return tonumber(row:match("^[^,]+,([^,]+)")) or 0 end
+	if type(row) == "table" then return row[2] or row.ms or 0 end
+	return 0
+end
+
+-- Decode a saved hitch into ms and { name, ms } culprits.
+function Core.DecodeHitch(row)
+	if type(row) == "table" then return row end
+	if type(row) ~= "string" then return nil end
+	local body, ctx = row:match("^([^;]*);?(.*)$")
+	local nums = {}
+	for n in (body or row):gmatch("[^,]+") do nums[#nums + 1] = tonumber(n) end
+	local combat, loading, heap
+	if ctx and ctx ~= "" then
+		local c = {}
+		for n in ctx:gmatch("[^,]+") do c[#c + 1] = tonumber(n) end
+		combat, loading, heap = c[1] == 1, c[2] == 1, c[3]
+	end
+	local top = {}
+	for i = 3, #nums, 2 do
+		local name = Core.AddonName(nums[i])
+		if name then top[#top + 1] = { name, nums[i + 1] } end
+	end
+	return {
+		at = nums[1], ms = nums[2], top = top, combat = combat or nil,
+		tags = loading and "just after a loading screen" or nil, heapKB = heap,
+	}
+end
+
+local function trimHitchList(list, cap)
+	if type(list) ~= "table" or #list <= cap then return 0, 0 end
+	sort(list, function(a, b) return hitchMs(a) > hitchMs(b) end)
+	local dropN, dropMs = 0, 0
+	for i = #list, cap + 1, -1 do
+		dropN = dropN + 1
+		dropMs = dropMs + hitchMs(list[i])
+		list[i] = nil
+	end
+	return dropN, dropMs
+end
+
+-- Drop unused addon names and rewrite ids.
+local function reindexNames()
+	local used, names = {}, {}
+	for _, rec in ipairs(db.sessions) do
+		if type(rec.a) == "table" then
+			for _, a in ipairs(rec.a) do used[a[1]] = true end
+		end
+		if type(rec.h) == "table" then
+			for _, h in ipairs(rec.h) do
+				if type(h) == "string" then
+					local i = 0
+					local body = h:match("^[^;]*") or h
+					for n in body:gmatch("[^,]+") do
+						i = i + 1
+						if i >= 3 and (i % 2) == 1 then used[tonumber(n)] = true end
+					end
+				elseif type(h) == "table" then
+					for i = 3, #h, 2 do used[h[i]] = true end
+				end
+			end
+		end
+	end
+	local map = {}
+	for i, name in ipairs(db.names or {}) do
+		if used[i] then
+			names[#names + 1] = name
+			map[i] = #names
+		end
+	end
+	for _, rec in ipairs(db.sessions) do
+		if type(rec.a) == "table" then
+			for _, a in ipairs(rec.a) do a[1] = map[a[1]] or a[1] end
+		end
+		if type(rec.h) == "table" then
+			for hi, h in ipairs(rec.h) do
+				if type(h) == "string" then
+					local nums, i = {}, 0
+					local body, suffix = h:match("^([^;]*)(;.*)$")
+					body = body or h
+					for n in body:gmatch("[^,]+") do
+						i = i + 1
+						local v = tonumber(n)
+						if i >= 3 and (i % 2) == 1 then v = map[v] or v end
+						nums[i] = tostring(v)
+					end
+					rec.h[hi] = concat(nums, ",") .. (suffix or "")
+				elseif type(h) == "table" then
+					for i = 3, #h, 2 do h[i] = map[h[i]] or h[i] end
+				end
+			end
+		end
+	end
+	db.names = names
+end
+
+-- Keep the last N sessions, the hitch cap, and the size ceiling. Oldest first out.
+local function pruneHistory()
+	if not (db and db.sessions and settings) then return end
+	local list = db.sessions
+	for _, rec in ipairs(list) do
+		if type(rec.h) == "table" then
+			local dropN, dropMs = trimHitchList(rec.h, settings.maxHitches)
+			if dropN > 0 then
+				rec.x = (rec.x or 0) + dropN
+				rec.xm = (rec.xm or 0) + dropMs
+			end
+		end
+	end
+	while #list > settings.maxSessions do list[#list] = nil end
+	while #list > 1 and sizeOf(db) > HISTORY_BYTES do list[#list] = nil end
+	reindexNames()
+end
+
+-- Snapshot the live session into history (newest first). Empty sessions are skipped.
+local function archiveSession()
+	if not db then return end
+	dropPending()
+	local s = S
+	if (s.frames or 0) <= 0 and (s.hitchCount or 0) <= 0 then return end
+	flush()
+	db.names = db.names or {}
+	local ix = nameIndex()
+	local addons = {}
+	for name, r in pairs(s.addons) do
+		if r.hitches > 0 then
+			addons[#addons + 1] = { name = name, hitches = r.hitches, hitchMs = r.hitchMs, hitchMax = r.hitchMax }
+		end
+	end
+	sort(addons, function(a, b) return a.hitchMs > b.hitchMs end)
+	local packed = {}
+	for i = 1, min(SESSION_ADDONS, #addons) do
+		local a = addons[i]
+		packed[i] = { intern(ix, a.name), a.hitches, a.hitchMs, a.hitchMax }
+	end
+	local hitches = {}
+	for i, row in ipairs(s.log or {}) do hitches[i] = packRow(ix, row) end
+	local rec = {
+		s = s.startedAt, e = time and time() or nil,
+		c = playerName(), z = zoneName(),
+		d = s.seconds, f = s.frames, n = s.hitchCount, m = s.hitchMs, w = s.worst, th = threshold,
+		a = packed, h = hitches,
+	}
+	if (s.dropN or 0) > 0 then rec.x, rec.xm = s.dropN, s.dropMs end
+	if ns.Stats then
+		local sum = ns.Stats.Summarize(s.samples or {}, s.seconds, s.hitchMs)
+		rec.sc, rec.gr = sum.score, sum.grade
+	end
+	table.insert(db.sessions, 1, rec)
+	pruneHistory()
+end
+
 local function save()
 	if not db then return end
+	archiveSession()
 	db.lastReport = capText(Core.Report(true))
 	db.lastReportAt = time and time() or nil
 end
@@ -610,6 +883,7 @@ function Core.Resume()
 end
 
 function Core.Reset()
+	archiveSession()
 	pending = nil
 	fresh()
 	rr, lastKB, ownWork, uiNext, chatNext = 0, nil, nil, 0, 0
@@ -636,6 +910,18 @@ function Core.Set(key, value)
 		memEvery = settings.memInterval
 		S.nextMem = S.seconds + memEvery
 		return memEvery
+	elseif key == "maxSessions" then
+		local v = tonumber(value)
+		if not v then return nil end
+		settings.maxSessions = num(v, 5, 100, DEFAULTS.maxSessions)
+		pruneHistory()
+		return settings.maxSessions
+	elseif key == "maxHitches" then
+		local v = tonumber(value)
+		if not v then return nil end
+		settings.maxHitches = num(v, 50, 2000, DEFAULTS.maxHitches)
+		pruneHistory()
+		return settings.maxHitches
 	end
 	return nil
 end
@@ -650,7 +936,135 @@ function Core.SetWindowOpen(open)
 end
 
 function Core.Session() return S end
+function Core.LiveSummary()
+	if not ns.Stats then return nil end
+	return ns.Stats.Summarize(S.samples or {}, S.seconds, S.hitchMs)
+end
 function Core.LastReport() return db and db.lastReport, db and db.lastReportAt end
+function Core.Sessions() return db and db.sessions or {} end
+function Core.HistorySize() return db and sizeOf(db) or 0 end
+function Core.AddonName(id) return db and db.names and db.names[id] or nil end
+
+-- Long names for a stored session, including the first saved format.
+function Core.SessionView(rec)
+	if not rec then return nil end
+	if rec.mig or rec.migrated then
+		return { mig = true, startAt = rec.startAt or rec.e, endAt = rec.endAt or rec.e, report = rec.r or rec.report }
+	end
+	return {
+		startAt = rec.s or rec.startAt, endAt = rec.e or rec.endAt,
+		char = rec.c, zone = rec.z,
+		seconds = rec.d or rec.seconds, frames = rec.f or rec.frames,
+		hitchCount = rec.n or rec.hitchCount, hitchMs = rec.m or rec.hitchMs, worst = rec.w or rec.worst,
+		threshold = rec.th or rec.threshold,
+		dropN = rec.x or 0, dropMs = rec.xm or 0,
+		addons = rec.a or rec.addons, hitches = rec.h or rec.hitches,
+	}
+end
+
+-- Parse YYYY-MM-DD or YYYY-MM-DDTHH:MM as local time. endOfDay: a date alone
+-- means 23:59:59 that day.
+function Core.ParseWhen(text, endOfDay)
+	if type(text) ~= "string" then return nil end
+	local y, m, d, hh, mm = text:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[Tt](%d%d):(%d%d)$")
+	if not y then
+		y, m, d = text:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+		if not y then return nil end
+		hh, mm = endOfDay and 23 or 0, endOfDay and 59 or 0
+		if not time then return nil end
+		return time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = hh, min = mm, sec = endOfDay and 59 or 0 })
+	end
+	if not time then return nil end
+	return time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = tonumber(hh), min = tonumber(mm), sec = 0 })
+end
+
+local function stamp(at)
+	if at and date then return date("%Y-%m-%d %H:%M", at) end
+	return "?"
+end
+Core.Stamp = stamp
+
+-- Sessions whose start or end falls in [fromAt, toAt], newest first.
+-- Either bound may be nil.
+function Core.SessionsBetween(fromAt, toAt)
+	local out = {}
+	for i, raw in ipairs(Core.Sessions()) do
+		local rec = Core.SessionView(raw)
+		local a, b = rec.startAt or rec.endAt, rec.endAt or rec.startAt
+		if a and b then
+			if (not fromAt or b >= fromAt) and (not toAt or a <= toAt) then
+				out[#out + 1] = { n = i, rec = rec }
+			end
+		elseif not fromAt and not toAt then
+			out[#out + 1] = { n = i, rec = rec }
+		end
+	end
+	return out
+end
+
+function Core.SessionLine(n, rec)
+	rec = Core.SessionView(rec or Core.Sessions()[n])
+	if not rec then return nil end
+	local when = stamp(rec.startAt) .. " to " .. stamp(rec.endAt)
+	if rec.mig then
+		return fmt("%d. %s · saved report from an earlier version", n, stamp(rec.endAt))
+	end
+	local who = rec.char and (" · " .. rec.char) or ""
+	local where = rec.zone and (" · " .. rec.zone) or ""
+	return fmt("%d. %s%s%s · %s · %d hitch%s · %.1f s", n, when, who, where, duration(rec.seconds),
+		rec.hitchCount or 0, (rec.hitchCount or 0) == 1 and "" or "es", (rec.hitchMs or 0) / 1000)
+end
+
+-- Plain-text report of a saved session.
+function Core.SessionReport(n)
+	local rec = Core.SessionView(Core.Sessions()[n])
+	if not rec then return nil end
+	if rec.mig and rec.report then return rec.report end
+	local L = {}
+	local function add(line) L[#L + 1] = line end
+	add(fmt("Hitch Detector %s session %d · %s to %s", Core.VERSION, n, stamp(rec.startAt), stamp(rec.endAt)))
+	if rec.char or rec.zone then
+		add(fmt("%s%s", rec.char or "", rec.zone and ((rec.char and " · " or "") .. rec.zone) or ""))
+	end
+	add(fmt("Session: %s measured · %s frames", duration(rec.seconds), commas(rec.frames or 0)))
+	add(fmt("Hitches (frames of %d ms or more): %d%s", rec.threshold or threshold, rec.hitchCount or 0,
+		(rec.hitchCount or 0) > 0 and fmt(" · worst %s ms · %.1f s in all", ms(rec.worst), (rec.hitchMs or 0) / 1000) or ""))
+	if rec.score or (Core.Sessions()[n] and Core.Sessions()[n].sc) then
+		local raw = Core.Sessions()[n]
+		add(fmt("Smoothness: %d (%s)", raw.sc or 0, raw.gr or "?"))
+	end
+	if (rec.dropN or 0) > 0 then
+		add(fmt("Kept the worst hitch records; %d smaller hitch%s (%.1f s) are in the totals only.",
+			rec.dropN, rec.dropN == 1 and "" or "es", (rec.dropMs or 0) / 1000))
+	end
+	add("")
+	local addons = rec.addons or {}
+	if #addons > 0 then
+		add("Culprit addons, most hitch time first (hitches it was in · hitch ms · worst ms · share of hitch time):")
+		for i, a in ipairs(addons) do
+			local name = a.name or Core.AddonName(a[1]) or "?"
+			local hitches, hitchMs, hitchMax = a.hitches or a[2], a.hitchMs or a[3], a.hitchMax or a[4]
+			local share = (rec.hitchMs or 0) > 0 and fmt("%.1f%%", (hitchMs or 0) * 100 / rec.hitchMs) or "-"
+			add(fmt("%2d. %s · %d · %s · %s · %s", i, Core.Label(name), hitches or 0, ms(hitchMs), ms(hitchMax), share))
+		end
+		add("")
+	end
+	local hitches = rec.hitches or {}
+	if #hitches > 0 then
+		add(fmt("Saved hitch records, newest first (%d):", #hitches))
+		for i = #hitches, 1, -1 do
+			local h = Core.DecodeHitch(hitches[i])
+			if h then
+				local parts = { ms(h.ms) .. " ms" }
+				for _, e in ipairs(h.top or {}) do parts[#parts + 1] = e[1] .. " " .. ms(e[2]) end
+				add("  " .. concat(parts, " · "))
+			end
+		end
+	else
+		add("No hitches in this session.")
+	end
+	return concat(L, "\n")
+end
 
 -- The newest n hitches, newest first.
 function Core.LastHitches(n)
@@ -676,7 +1090,7 @@ function Core.TopAddons(n)
 end
 
 -- Brings every addon's estimate up to this frame.
-local function flush()
+flush = function()
 	if not P then return end
 	local frames = S.frames
 	for i = 1, #names do
@@ -702,7 +1116,7 @@ function Core.Status()
 		threshold, s.hitchCount > 0 and (" · worst " .. ms(s.worst) .. " ms") or "")
 end
 
-local function commas(n)
+commas = function(n)
 	local s = tostring(floor(n))
 	local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
 	return (out:gsub("^,", ""))
@@ -721,7 +1135,16 @@ function Core.Report(quiet)
 	flush()
 	local L = {}
 	local function add(line) L[#L + 1] = line end
+	local sum = ns.Stats and ns.Stats.Summarize(s.samples or {}, s.seconds, s.hitchMs)
 	add(fmt("Hitch Detector %s report%s", Core.VERSION, date and (" · " .. date("%Y-%m-%d %H:%M")) or ""))
+	add("")
+	add("Summary")
+	if sum then
+		add(fmt("  Smoothness: %d (%s)", sum.score, sum.grade))
+		add("  Top problem: " .. sum.problem)
+		add(fmt("  Hitch rate: %.1f a minute · median %s ms · p95 %s ms · worst %s ms",
+			sum.rate, ms(sum.median), ms(sum.p95), ms(sum.worst)))
+	end
 	if GetBuildInfo then
 		local version, build, _, toc = GetBuildInfo()
 		add(fmt("Client: %s build %s (interface %s)%s", tostring(version), tostring(build), tostring(toc), GetLocale and (", " .. GetLocale()) or ""))
@@ -745,6 +1168,29 @@ function Core.Report(quiet)
 		add("The game's addon profiler is off or missing on this client: only frame times are recorded, no addon times.")
 	end
 	add("")
+	if sum then
+		add("Severity breakdown")
+		add(fmt("  Minor %d · Moderate %d · Severe %d · Critical %d",
+			sum.severity.Minor, sum.severity.Moderate, sum.severity.Severe, sum.severity.Critical))
+		add("")
+		add("Causes by category")
+		local lost = max(1, sum.addonMs + sum.gameMs + sum.unmeasMs)
+		add(fmt("  Hitch time: addons %.1f%% · game %.1f%% · unmeasured %.1f%%",
+			ns.Stats.Pct(sum.addonMs, lost), ns.Stats.Pct(sum.gameMs, lost), ns.Stats.Pct(sum.unmeasMs, lost)))
+		add(fmt("  Addon %d · Game %d · Unmeasured %d · Memory %d · Loading %d",
+			sum.cause.Addon, sum.cause.Game, sum.cause.Unmeasured, sum.cause.Memory, sum.cause.Loading))
+		add(fmt("  Context: combat %d · loading %d · idle %d", sum.context.combat, sum.context.loading, sum.context.idle))
+		add("")
+		add("Top culprits")
+		if #sum.culprits == 0 then add("  (none)") end
+		for i = 1, min(10, #sum.culprits) do
+			local c = sum.culprits[i]
+			local share = s.hitchMs > 0 and fmt("%.1f%%", c.hitchMs * 100 / s.hitchMs) or "-"
+			add(fmt("  %2d. %s · blame %.1f · %d hitches · %s ms · worst %s ms · %s",
+				i, Core.Label(c.name), c.blame, c.hitches, ms(c.hitchMs), ms(c.worst), share))
+		end
+		add("")
+	end
 	if P then
 		add("Addons, most time per frame first (avg ms a frame · peak ms · frames over 5/10/50 ms · hitches it was in · its share of hitch time):")
 		local list = Core.TopAddons()
@@ -785,17 +1231,23 @@ function Core.Report(quiet)
 		add("")
 	end
 	if s.hitchCount > 0 then
+		add("Worst hitches")
 		add("Hitch lines: time into the session · frame · addons, game, unmeasured · top addons in ms · context")
 		if s.hitchCount > REPORT_LAST then
 			add("Worst hitches:")
 			for _, h in ipairs(s.worstList) do add("  " .. Core.HitchLine(h, true)) end
+		else
+			for _, h in ipairs(s.worstList) do add("  " .. Core.HitchLine(h, true)) end
 		end
+		add("")
+		add("Timeline")
 		add(fmt("Last %d hitch%s, newest first:", min(REPORT_LAST, s.n), s.n == 1 and "" or "es"))
 		for _, h in ipairs(Core.LastHitches(REPORT_LAST)) do add("  " .. Core.HitchLine(h, true)) end
 	else
 		add("No hitches yet.")
 	end
 	add("")
+	add("Memory")
 	if s.mem then
 		local total = 0
 		for _, kb in pairs(s.mem) do total = total + kb end
@@ -831,6 +1283,7 @@ function Core.Report(quiet)
 		if ok and type(v) == "number" then line = line .. fmt("; the game's profiler says %.4f ms a frame", v) end
 	end
 	add(line)
+	add("Settings")
 	add(fmt("Settings: hitch threshold %d ms · chat line %s · memory sample %s", threshold, settings and settings.chat and "on" or "off",
 		memEvery > 0 and fmt("every %d s", memEvery) or "on request only"))
 	S.own.other = S.own.other + (clock() - t0)
@@ -845,11 +1298,15 @@ Core.say = say
 local HELP = {
 	"/hd: show or hide the window (/hitch works too)",
 	"/hd report: the report to copy · /hd last: the last session's report",
+	"/hd sessions: saved sessions · /hd session <n>: one of them · /hd sessions <from> <to>",
+	"/hd sessions keep <n>: how many sessions to keep (5-100, now %d)",
+	"/hd sessions hitches <n>: hitch records kept per session (50-2000, now %d)",
 	"/hd pause, /hd resume, /hd reset",
 	"/hd threshold <ms>: a hitch is a frame this long or longer (10-1000, now %d)",
 	"/hd chat on|off: one chat line per hitch (now %s)",
 	"/hd memory <seconds>: sample memory this often, 0 for on request only (now %s)",
 	"/hd mem: sample memory now",
+	"Dates: YYYY-MM-DD or YYYY-MM-DDTHH:MM. Newest saved session is 1.",
 }
 
 function Core.Command(msg)
@@ -874,7 +1331,35 @@ function Core.Command(msg)
 		say("running.")
 	elseif cmd == "reset" then
 		Core.Reset()
-		say("reset: a new session starts now.")
+		say("reset: the session was saved and a new one starts now.")
+	elseif cmd == "sessions" then
+		local a, b = arg:match("^(%S+)%s+(%S+)$")
+		if arg == "" then
+			UI.ShowSessions()
+		elseif a == "keep" then
+			local v = Core.Set("maxSessions", b)
+			say(v and fmt("keeping the last %d sessions.", v) or "give a number of sessions, e.g. /hd sessions keep 20")
+		elseif a == "hitches" then
+			local v = Core.Set("maxHitches", b)
+			say(v and fmt("keeping up to %d hitch records a session.", v) or "give a number of hitch records, e.g. /hd sessions hitches 500")
+		elseif a and b then
+			local fromAt, toAt = Core.ParseWhen(a, false), Core.ParseWhen(b, true)
+			if not (fromAt and toAt) then
+				say("give dates as YYYY-MM-DD or YYYY-MM-DDTHH:MM, e.g. /hd sessions 2026-12-01 2026-12-10")
+			else
+				UI.ShowSessions(fromAt, toAt)
+			end
+		else
+			say("use /hd sessions, /hd sessions <from> <to>, /hd sessions keep <n> or /hd sessions hitches <n>")
+		end
+	elseif cmd == "session" then
+		local n = tonumber(arg)
+		local text = n and Core.SessionReport(n)
+		if text then
+			UI.ShowText("Session " .. n, text)
+		else
+			say("give a saved session number, e.g. /hd session 1")
+		end
 	elseif cmd == "threshold" then
 		local v = Core.Set("threshold", arg)
 		say(v and fmt("a hitch is now a frame of %d ms or more.", v) or "give a number of ms, e.g. /hd threshold 50")
@@ -900,7 +1385,9 @@ function Core.Command(msg)
 	else
 		for _, line in ipairs(HELP) do
 			say(fmt(line, line:find("threshold") and threshold or line:find("chat on") and (settings.chat and "on" or "off")
-				or line:find("memory <") and (memEvery > 0 and (memEvery .. " s") or "on request") or nil))
+				or line:find("memory <") and (memEvery > 0 and (memEvery .. " s") or "on request")
+				or line:find("keep <n>") and settings.maxSessions
+				or line:find("hitches <n>") and settings.maxHitches or nil))
 		end
 	end
 end
