@@ -13,7 +13,9 @@ local fmt = string.format
 local WIDTH, HEIGHT = 640, 440
 local ROWS = 14
 local frame, status, left, right, copyPane, copyBox, copyTitle
+local sessionPane, sessionRows, sessionTitle
 local pauseButton, thresholdBox, memoryBox, chatCheck
+local SESSION_ROWS = 12
 
 local function text(parent, font, justify)
 	local fs = parent:CreateFontString(nil, "OVERLAY", font or "GameFontHighlightSmall")
@@ -129,7 +131,7 @@ local function build()
 	mem:SetPoint("LEFT", reset, "RIGHT", 6, 0)
 	local report = button("Report", f, "Copy report", 110, function() UI.ShowText("Report", Core.Report()) end)
 	report:SetPoint("LEFT", mem, "RIGHT", 6, 0)
-	local last = button("Last", f, "Last session", 110, function() Core.Command("last") end)
+	local last = button("Last", f, "Sessions", 110, function() UI.ShowSessions() end)
 	last:SetPoint("LEFT", report, "RIGHT", 6, 0)
 
 	local tLabel = text(f, "GameFontHighlightSmall")
@@ -183,6 +185,35 @@ local function build()
 	scroll:SetScrollChild(copyBox)
 	copyPane:Hide()
 
+	-- Saved sessions, newest first; a row opens that session's report.
+	sessionPane = CreateFrame("Frame", "HitchDetectorSessions", f)
+	sessionPane:SetPoint("TOPLEFT", 10, -28)
+	sessionPane:SetPoint("BOTTOMRIGHT", -10, 10)
+	sessionPane:SetFrameLevel(f:GetFrameLevel() + 10)
+	sessionPane:EnableMouse(true)
+	local sbg = sessionPane:CreateTexture(nil, "BACKGROUND")
+	sbg:SetAllPoints()
+	sbg:SetColorTexture(0.05, 0.05, 0.05, 0.96)
+	sessionTitle = text(sessionPane, "GameFontNormal")
+	sessionTitle:SetPoint("TOPLEFT", 8, -6)
+	sessionTitle:SetWidth(WIDTH - 140)
+	local sback = button("SessionsBack", sessionPane, "Back", 80, function() sessionPane:Hide() end)
+	sback:SetPoint("TOPRIGHT", -6, -2)
+	sessionRows = {}
+	for i = 1, SESSION_ROWS do
+		local row = CreateFrame("Button", "HitchDetectorSession" .. i, sessionPane)
+		row:SetPoint("TOPLEFT", 8, -28 - (i - 1) * 22)
+		row:SetSize(WIDTH - 40, 20)
+		row:SetScript("OnClick", function(self)
+			if self.n then UI.ShowText("Session " .. self.n, Core.SessionReport(self.n) or "") end
+		end)
+		row.label = text(row)
+		row.label:SetPoint("LEFT", 4, 0)
+		row.label:SetWidth(WIDTH - 48)
+		sessionRows[i] = row
+	end
+	sessionPane:Hide()
+
 	frame = f
 	f:Hide()
 end
@@ -215,12 +246,29 @@ end
 function UI.ShowText(titleText, body)
 	if not frame then build() end
 	frame:Show()
+	if sessionPane then sessionPane:Hide() end
 	copyTitle:SetText(titleText .. ": press Ctrl+C to copy")
 	copyBox.report = body
 	copyBox:SetText(body)
 	copyPane:Show()
 	copyBox:SetFocus()
 	copyBox:HighlightText()
+end
+
+-- Lists saved sessions. fromAt/toAt limit the list to that date and time range.
+function UI.ShowSessions(fromAt, toAt)
+	if not frame then build() end
+	frame:Show()
+	copyPane:Hide()
+	local list = Core.SessionsBetween(fromAt, toAt)
+	sessionTitle:SetText(#list == 0 and "No saved sessions in this range" or "Saved sessions, newest first")
+	for i = 1, SESSION_ROWS do
+		local row, e = sessionRows[i], list[i]
+		row.n = e and e.n or nil
+		row.label:SetText(e and Core.SessionLine(e.n, e.rec) or "")
+		if e then row:Show() else row:Hide() end
+	end
+	sessionPane:Show()
 end
 
 function HitchDetector_OnAddonCompartmentClick() UI.Toggle() end
