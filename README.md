@@ -22,6 +22,7 @@ Standalone — works with any set of addons and requires no libraries or depende
 - **On-request memory profiling** — Samples every non-secure addon's memory on demand (`/hd mem` or the window button) or on an optional timer (`/hd memory 60`), showing total usage and MB/KB growth per minute. Secure Blizzard addons are skipped safely.
 - **Self-measuring & ultra-light** — Reports its own average ms/frame alongside the game profiler's figure for Hitch Detector itself.
 - **Copy-ready plain-text reports** — One click or `/hd report` opens a clean, colour-code-free report already selected for `Ctrl+C`, and automatically saves your last session's report on logout (`/hd last`).
+- **Hitch counter** — A small on-screen button shows this session's hitch count and shifts from green to yellow to red as the hitch rate rises. Drag it, lock it, or hide it with `/hd button`. Left-click lists saved sessions; pick one to open its report.
 - **Session history** — Each finished session (logout, reload, or `/hd reset`) is stored as compact data: start and end time, character, zone, totals, culprit addons, and hitch records (time, length, top addons). Reports are built from that data when you ask. List sessions with `/hd sessions`, open one with `/hd session <n>`, or limit the list to a date and time range. The last 20 sessions are kept by default (5–100), with up to 500 hitch records each (the worst ones, plus totals, when a session has more). History is pruned at logout.
 - **Graceful profiler fallback** — Addon timings come from the client's `C_AddOnProfiler`. If the profiler is disabled or unavailable, Hitch Detector still records hitches, frame times, heap activity, and context.
 
@@ -65,6 +66,9 @@ Standalone — works with any set of addons and requires no libraries or depende
 | `/hd sessions <from> <to>` | List sessions overlapping that range. Dates are `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM` (local time) |
 | `/hd sessions keep <n>` | Keep at most this many sessions (`5`–`100`, default `20`) |
 | `/hd sessions hitches <n>` | Keep at most this many hitch records per session (`50`–`2000`, default `500`); if a session has more, the worst are kept and the totals still count every hitch |
+| `/hd button` | Show or hide the hitch counter button |
+| `/hd button on` / `off` | Show or hide the hitch counter |
+| `/hd button lock` / `unlock` | Lock the counter in place (Shift-drag still moves it) or unlock it |
 | `/hd pause` / `/hd resume` | Pause or resume watching (when paused, `OnUpdate` is detached and costs nothing) |
 | `/hd reset` | Clear all counters and hitches and start a fresh session |
 | `/hd threshold <ms>` | Set the hitch threshold in ms (`10`–`1000`, default `50`) |
@@ -153,6 +157,7 @@ HitchDetector/
   HitchDetector.toc   # Addon manifest (Interface 16001)
   Core.lua            # Frame watcher, profiler sampling, hitches, reports, slash commands
   UI.lua              # Native Blizzard-template window & copy dialog
+  Button.lua          # On-screen hitch counter, drag, lock, session menu
   LICENSE             # GPL-3.0 license copy shipped inside the addon
 tests/
   stub.lua            # Mock WoW client, frames, clock, memory & frame-lagged profiler

@@ -30,7 +30,7 @@ function Object:RegisterEvent(e)
 end
 function Object:UnregisterEvent(e) self.events[e] = nil end
 function Object:SetText(t) self.text = t end
-function Object:GetText() return self.text end
+function Object:GetText() return rawget(self, "text") end
 function Object:Show()
 	if not self.shown then
 		self.shown = true
@@ -48,11 +48,31 @@ function Object:SetChecked(v) self.checked = v end
 function Object:GetChecked() return self.checked end
 function Object:HasFocus() return false end
 function Object:GetFrameLevel() return 1 end
-function Object:CreateFontString() return Stub.object() end
+function Object:CreateFontString()
+	local fs = Stub.object()
+	fs.SetTextColor = function(self, r, g, b, a) self.color = { r, g, b, a } end
+	return fs
+end
 function Object:CreateTexture() return Stub.object() end
+function Object:SetSize(w, h) self.w, self.h = w, h end
+function Object:SetWidth(w) self.w = w end
+function Object:SetHeight(h) self.h = h end
+function Object:ClearAllPoints() self.points = {} end
+function Object:SetPoint(point, rel, relPoint, x, y)
+	if type(self.points) ~= "table" then self.points = {} end
+	self.points[#self.points + 1] = { point, rel, relPoint, x, y }
+	if point == "CENTER" and relPoint == "BOTTOMLEFT" then self.cx, self.cy = x, y end
+end
+function Object:GetCenter()
+	local x, y = rawget(self, "cx"), rawget(self, "cy")
+	return x or 100, y or 100
+end
+function Object:StartMoving() self.moving = true end
+function Object:StopMovingOrSizing() self.moving = nil end
+function Object:SetTextColor(r, g, b, a) self.color = { r, g, b, a } end
 
 function Stub.object()
-	return setmetatable({ scripts = {}, events = {}, shown = true }, Object)
+	return setmetatable({ scripts = {}, events = {}, shown = true, points = {} }, Object)
 end
 
 function Stub.install()
@@ -88,6 +108,8 @@ function Stub.install()
 	_G.UnitName = function() return "Tester" end
 	_G.GetSubZoneText = function() return "Valley of Strength" end
 	_G.IsInInstance = function() return false, "none" end
+	_G.IsShiftKeyDown = function() return Stub.shift end
+	Stub.shift = false
 	_G.print = function(s) Stub.printed[#Stub.printed + 1] = s end
 	_G.SlashCmdList = {}
 	_G.UIParent = Stub.object()
@@ -173,7 +195,10 @@ end
 -- Loads the addon's files as the client does, with one namespace.
 function Stub.load()
 	Stub.ns = {}
-	for _, file in ipairs({ "Core.lua", "UI.lua" }) do
+	local files = { "Core.lua", "UI.lua" }
+	local bf = io.open(root .. "/HitchDetector/Button.lua", "r")
+	if bf then bf:close(); files[#files + 1] = "Button.lua" end
+	for _, file in ipairs(files) do
 		local chunk = assert(loadfile(root .. "/HitchDetector/" .. file))
 		chunk("HitchDetector", Stub.ns)
 	end

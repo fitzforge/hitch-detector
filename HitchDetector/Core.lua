@@ -42,7 +42,7 @@ local SESSION_ADDONS = 20 -- culprit addons kept with a saved session
 local HISTORY_BYTES = 900 * 1024 -- whole SavedVariables estimate; defaults stay well under 1 MB
 -- Memory is sampled on request by default: UpdateAddOnMemoryUsage walks every
 -- addon's memory and, with many addons loaded, is a hitch of its own.
-local DEFAULTS = { threshold = 50, chat = false, memInterval = 0, maxSessions = 20, maxHitches = 500 }
+local DEFAULTS = { threshold = 50, chat = false, memInterval = 0, maxSessions = 20, maxHitches = 500, button = true, buttonLock = false }
 local SETTINGS_VERSION = 3
 Core.DEFAULTS, Core.TOP, Core.RING, Core.REPORT_CAP = DEFAULTS, TOP, RING, REPORT_CAP
 Core.SESSION_ADDONS, Core.HISTORY_BYTES = SESSION_ADDONS, HISTORY_BYTES
@@ -199,6 +199,8 @@ local function loadDB()
 		memInterval = st.memInterval == 0 and 0 or num(st.memInterval, 10, 3600, DEFAULTS.memInterval),
 		maxSessions = num(st.maxSessions, 5, 100, DEFAULTS.maxSessions),
 		maxHitches = num(st.maxHitches, 50, 2000, DEFAULTS.maxHitches),
+		button = st.button ~= false,
+		buttonLock = st.buttonLock == true,
 		v = SETTINGS_VERSION,
 	}
 	-- 0.1.0 sampled every 60 s by default; an untouched 60 from then becomes on request.
@@ -220,7 +222,11 @@ local function loadDB()
 	if #sessions == 0 and lastReport then
 		sessions[1] = { mig = 1, e = lastReportAt, r = lastReport }
 	end
-	db = { settings = settings, lastReport = lastReport, lastReportAt = lastReportAt, names = names, sessions = sessions }
+	local buttonPos
+	if type(old.buttonPos) == "table" and type(old.buttonPos[1]) == "number" and type(old.buttonPos[2]) == "number" then
+		buttonPos = { old.buttonPos[1], old.buttonPos[2] }
+	end
+	db = { settings = settings, lastReport = lastReport, lastReportAt = lastReportAt, names = names, sessions = sessions, buttonPos = buttonPos }
 	HitchDetectorDB = db
 	threshold, memEvery = settings.threshold, settings.memInterval
 end
@@ -468,6 +474,7 @@ local function finalize(h, app, all)
 		end
 	end
 	chatLine(h)
+	if ns.Button then ns.Button.Refresh() end
 	-- Compact live log for the saved session: time, length, top culprits.
 	local log = S.log
 	if log then
@@ -600,6 +607,10 @@ local function onUpdate(_, elapsed)
 		ns.UI.Refresh()
 		s.own.ui = s.own.ui + (clock() - t1)
 	end
+	if ns.Button and s.seconds >= (s.buttonNext or 0) then
+		s.buttonNext = s.seconds + UI_EVERY
+		ns.Button.Refresh()
+	end
 	s.own.watch = s.own.watch + (clock() - t0)
 end
 
@@ -615,6 +626,7 @@ local function start()
 	initProfiler()
 	scanAddOns()
 	fresh()
+	if ns.Button then ns.Button.Init() end
 	if not paused then run() end
 end
 
@@ -861,6 +873,7 @@ function Core.Reset()
 	rr, lastKB, ownWork, uiNext, chatNext = 0, nil, nil, 0, 0
 	skipNext = true
 	clearEvents()
+	if ns.Button then ns.Button.Refresh() end
 end
 
 -- Changes a setting; returns its new value, or nil for a bad one.
@@ -894,6 +907,13 @@ function Core.Set(key, value)
 		settings.maxHitches = num(v, 50, 2000, DEFAULTS.maxHitches)
 		pruneHistory()
 		return settings.maxHitches
+	elseif key == "button" then
+		settings.button = value and true or false
+		if ns.Button then ns.Button.Apply() end
+		return settings.button
+	elseif key == "buttonLock" then
+		settings.buttonLock = value and true or false
+		return settings.buttonLock
 	end
 	return nil
 end
@@ -1231,6 +1251,8 @@ local HELP = {
 	"/hd chat on|off: one chat line per hitch (now %s)",
 	"/hd memory <seconds>: sample memory this often, 0 for on request only (now %s)",
 	"/hd mem: sample memory now",
+	"/hd button: show or hide the hitch counter (now %s)",
+	"/hd button lock|unlock: lock the counter in place (now %s)",
 	"Dates: YYYY-MM-DD or YYYY-MM-DDTHH:MM. Newest saved session is 1.",
 }
 
@@ -1277,6 +1299,24 @@ function Core.Command(msg)
 		else
 			say("use /hd sessions, /hd sessions <from> <to>, /hd sessions keep <n> or /hd sessions hitches <n>")
 		end
+	elseif cmd == "button" then
+		if arg == "lock" then
+			Core.Set("buttonLock", true)
+			say("the hitch counter is locked. Shift-drag moves it.")
+		elseif arg == "unlock" then
+			Core.Set("buttonLock", false)
+			say("the hitch counter can be dragged.")
+		elseif arg == "on" or arg == "show" then
+			Core.Set("button", true)
+			say("hitch counter shown.")
+		elseif arg == "off" or arg == "hide" then
+			Core.Set("button", false)
+			say("hitch counter hidden.")
+		else
+			local on = not settings.button
+			Core.Set("button", on)
+			say(on and "hitch counter shown." or "hitch counter hidden.")
+		end
 	elseif cmd == "session" then
 		local n = tonumber(arg)
 		local text = n and Core.SessionReport(n)
@@ -1312,7 +1352,9 @@ function Core.Command(msg)
 			say(fmt(line, line:find("threshold") and threshold or line:find("chat on") and (settings.chat and "on" or "off")
 				or line:find("memory <") and (memEvery > 0 and (memEvery .. " s") or "on request")
 				or line:find("keep <n>") and settings.maxSessions
-				or line:find("hitches <n>") and settings.maxHitches or nil))
+				or line:find("hitches <n>") and settings.maxHitches
+				or line:find("/hd button:") and (settings.button and "shown" or "hidden")
+				or line:find("button lock") and (settings.buttonLock and "locked" or "unlocked") or nil))
 		end
 	end
 end
